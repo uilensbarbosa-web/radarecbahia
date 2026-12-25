@@ -1,32 +1,23 @@
 let todasNoticias = [];
 
 function classificarNoticia(titulo) {
-    const t = titulo.toLowerCase();
-    if (t.includes('renova') || t.includes('estende') || t.includes('amplia contrato')) {
+    // Sem acentos e por palavra inteira, para "sai" não casar com "Saiba"
+    const t = titulo.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    if (/\b(renov\w*|estende\w*|amplia contrato)\b/.test(t)) {
         return { tipo: 'renovacao', label: '✍️ Renovação' };
     }
-    if (t.includes('saída') || t.includes('sai') || t.includes('empresta') || t.includes('empréstimo') || t.includes('rescinde') || t.includes('vende') || t.includes('deixa o bahia')) {
+    if (/\b(saida|sai|empresta|emprestad[oa]|rescinde\w*|rescisao|vende\w*|venda|deixa o (bahia|esquadrao))\b/.test(t)) {
         return { tipo: 'saida', label: '📤 Saída / Empréstimo' };
     }
     return { tipo: 'chegada', label: '📥 Chegada / Rumor' };
 }
 
-function formatarItemNoticia(tituloOriginal, link, pubDate) {
-    const cat = classificarNoticia(tituloOriginal);
-    const dataObj = new Date(pubDate);
-    const dataFormatada = isNaN(dataObj) ? 'Recente' : dataObj.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
-    const partesTitulo = tituloOriginal.split(' - ');
-    const fonte = partesTitulo.length > 1 ? partesTitulo.pop() : 'Portal Esportivo';
-    const tituloLimpo = partesTitulo.join(' - ');
-
-    return {
-        titulo: tituloLimpo,
-        link: link,
-        data: dataFormatada,
-        fonte: fonte,
-        tipo: cat.tipo,
-        label: cat.label
-    };
+// Cria um elemento usando textContent, para texto externo nunca virar HTML
+function criar(tag, texto, classe) {
+    const el = document.createElement(tag);
+    if (texto) el.textContent = texto;
+    if (classe) el.className = classe;
+    return el;
 }
 
 async function carregarNoticias() {
@@ -39,30 +30,17 @@ async function carregarNoticias() {
         const listaBruta = await resposta.json();
 
         if (Array.isArray(listaBruta) && listaBruta.length > 0) {
-            todasNoticias = listaBruta.map(item => {
-                const cat = classificarNoticia(item.titulo);
-                return {
-                    titulo: item.titulo,
-                    link: item.link,
-                    data: item.data,
-                    fonte: item.fonte,
-                    tipo: cat.tipo,
-                    label: cat.label
-                };
-            });
-
+            todasNoticias = listaBruta.map(item => ({ ...item, ...classificarNoticia(item.titulo) }));
             statusEl.style.display = 'none';
-            renderizarNoticias(todasNoticias);
-                } else {
+            // Respeita o filtro que o usuário já tenha escolhido durante o carregamento
+            document.querySelector('.filtros button.ativo').click();
+        } else {
             statusEl.innerText = '⚠️ Nenhuma movimentação encontrada nos portais no momento.';
-        }
-
         }
     } catch (erro) {
         statusEl.innerText = `⚠️ Não foi possível carregar as notícias (${erro.message}).`;
     }
 }
-
 
 function renderizarNoticias(lista) {
     const grid = document.getElementById('grid-noticias');
@@ -74,18 +52,19 @@ function renderizarNoticias(lista) {
     }
 
     lista.forEach(n => {
-        const card = document.createElement('div');
-        card.className = `card ${n.tipo}`;
-        card.innerHTML = `
-            <div>
-                <span class="badge">${n.label}</span>
-                <h3>${n.titulo}</h3>
-            </div>
-            <div class="card-footer">
-                <span>📰 ${n.fonte} • ${n.data}</span>
-                <a href="${n.link}" target="_blank" rel="noopener noreferrer">Ler matéria ↗</a>
-            </div>
-        `;
+        const card = criar('div', '', `card ${n.tipo}`);
+
+        const topo = criar('div');
+        topo.append(criar('span', n.label, 'badge'), criar('h3', n.titulo));
+
+        const rodape = criar('div', '', 'card-footer');
+        const link = criar('a', 'Ler matéria ↗');
+        link.href = n.link;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        rodape.append(criar('span', `📰 ${n.fonte} • ${n.data}`), link);
+
+        card.append(topo, rodape);
         grid.appendChild(card);
     });
 }
@@ -101,23 +80,32 @@ function filtrar(categoria, botao) {
     }
 }
 
+const CHAVE_COMENTARIOS = 'radar_bahia_comentarios';
+
+function lerComentarios() {
+    try {
+        const salvos = JSON.parse(localStorage.getItem(CHAVE_COMENTARIOS));
+        return Array.isArray(salvos) ? salvos : [];
+    } catch {
+        return [];
+    }
+}
+
 function carregarComentarios() {
-    const salvos = JSON.parse(localStorage.getItem('radar_bahia_comentarios')) || [
-        { nome: 'Bora Bahêa', texto: 'Bora Esquadrão! Acompanhando todas as movimentações da janela.', data: 'Hoje' }
-    ];
+    const salvos = lerComentarios();
     const lista = document.getElementById('lista-comentarios');
     lista.innerHTML = '';
 
+    if (salvos.length === 0) {
+        lista.appendChild(criar('p', 'Nenhum comentário ainda. Seja o primeiro!', 'aviso-local'));
+        return;
+    }
+
     salvos.forEach(c => {
-        const item = document.createElement('div');
-        item.className = 'comentario-item';
-        item.innerHTML = `
-            <div class="comentario-topo">
-                <strong>${c.nome}</strong>
-                <span>${c.data}</span>
-            </div>
-            <p>${c.texto}</p>
-        `;
+        const item = criar('div', '', 'comentario-item');
+        const topo = criar('div', '', 'comentario-topo');
+        topo.append(criar('strong', c.nome), criar('span', c.data));
+        item.append(topo, criar('p', c.texto));
         lista.appendChild(item);
     });
 }
@@ -130,11 +118,15 @@ function adicionarComentario() {
 
     if (!texto) return alert('Escreva um comentário antes de publicar!');
 
-    const salvos = JSON.parse(localStorage.getItem('radar_bahia_comentarios')) || [];
-    const agora = new Date().toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-
+    const salvos = lerComentarios();
+    const agora = new Date().toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
     salvos.unshift({ nome, texto, data: agora });
-    localStorage.setItem('radar_bahia_comentarios', JSON.stringify(salvos));
+
+    try {
+        localStorage.setItem(CHAVE_COMENTARIOS, JSON.stringify(salvos));
+    } catch {
+        return alert('Não foi possível salvar o comentário neste navegador.');
+    }
 
     nomeInput.value = '';
     textoInput.value = '';

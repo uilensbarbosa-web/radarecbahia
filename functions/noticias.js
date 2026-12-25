@@ -1,102 +1,93 @@
-export async function onRequest() {
-    const noticias = [];
-    const linksVistos = new Set();
+const FONTES = [
+    {
+        // Fonte principal: Google Notícias (reúne vários portais; título vem como "Manchete - Portal")
+        nome: 'Google Notícias',
+        url: 'https://news.google.com/rss/search?q=' +
+            encodeURIComponent('"Bahia" (contrata OR reforço OR renova OR empréstimo OR negocia OR "mercado da bola") futebol when:30d') +
+            '&hl=pt-BR&gl=BR&ceid=BR:pt-419'
+    },
+    // Fontes extras: se alguma falhar, as outras continuam funcionando
+    { nome: 'Bahia Notícias', url: 'https://www.bahianoticias.com.br/esportes/rss.xml' },
+    { nome: 'Futebol Baiano', url: 'https://futebolbahiano.org/feed/' }
+];
 
-    const limparTexto = (str) => str
+const semAcento = (s) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+const MENCIONA_BAHIA = /\b(bahia|esquadrao)\b/;
+const MERCADO = /\b(contrat\w*|reforco\w*|renov\w*|emprest\w*|negoci\w*|acert[aou]\w*|anunci\w*|sondag\w*|sonda|proposta|alvo|interess\w*|vend[aeiu]\w*|rescis\w*|rescind\w*|saida|sai|assina\w*|janela|mercado|transfer\w*|deixa\w*|estende|amplia)\b/;
+
+function limparTexto(str) {
+    const entidades = { quot: '"', apos: "'", amp: '&', lt: '<', gt: '>', nbsp: ' ' };
+    return str
         .replace(/<!\[CDATA\[|\]\]>/g, '')
         .replace(/<[^>]+>/g, '')
-        .replace(/&quot;/g, '"')
-        .replace(/&#039;/g, "'")
-        .replace(/&amp;/g, '&')
+        .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+        .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+        .replace(/&(quot|apos|amp|lt|gt|nbsp);/g, (_, n) => entidades[n])
         .trim();
+}
 
-    // Fonte 1: Bahia Notícias (RSS Oficial de Esportes)
-    try {
-        const resBN = await fetch('https://www.bahianoticias.com.br/esportes/rss.xml', {
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
-        if (resBN.ok) {
-            const xml = await resBN.text();
-            const items = xml.split('<item>').slice(1);
-            for (const item of items) {
-                const tituloMatch = item.match(/<title>([\s\S]*?)<\/title>/);
-                const linkMatch = item.match(/<link>([\s\S]*?)<\/link>/);
-                const dataMatch = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+function campo(item, tag) {
+    const m = item.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`));
+    return m ? limparTexto(m[1]) : '';
+}
 
-                if (tituloMatch && linkMatch) {
-                    const titulo = limparTexto(tituloMatch[1]);
-                    const link = limparTexto(linkMatch[1]);
-                    // Filtra apenas notícias relacionadas ao Bahia
-                    if (/bahia|esquadrão|tricolor|ceni/i.test(titulo) && !linksVistos.has(link)) {
-                        linksVistos.add(link);
-                        noticias.push({
-                            titulo,
-                            link,
-                            fonte: 'Bahia Notícias',
-                            data: dataMatch ? new Date(limparTexto(dataMatch[1])).toLocaleDateString('pt-BR') : 'Recente'
-                        });
-                    }
-                }
-            }
+async function lerFonte({ nome, url }) {
+    const res = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; RadarECBahia/1.0)' },
+        signal: AbortSignal.timeout(8000)
+    });
+    if (!res.ok) throw new Error(`${nome}: HTTP ${res.status}`);
+    const xml = await res.text();
+    if (!/<rss|<feed|<channel/i.test(xml)) throw new Error(`${nome}: resposta não é RSS`);
+
+    return xml.split(/<item[\s>]/).slice(1).map((item) => {
+        let titulo = campo(item, 'title');
+        let fonte = nome;
+        const portal = campo(item, 'source');
+        if (portal) {
+            fonte = portal;
+            if (titulo.endsWith(` - ${portal}`)) titulo = titulo.slice(0, -(portal.length + 3));
         }
-    } catch (e) {}
+        const data = new Date(campo(item, 'pubDate'));
+        return { titulo, link: campo(item, 'link'), fonte, timestamp: data.getTime() || 0 };
+    });
+}
 
-    // Fonte 2: ECBahia.com (Seção Mercado da Bola)
-    try {
-        const resECB = await fetch('https://ecbahia.com', {
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+export async function onRequest() {
+    const resultados = await Promise.allSettled(FONTES.map(lerFonte));
+    resultados
+        .filter((r) => r.status === 'rejected')
+        .forEach((r) => console.warn('Falha na fonte:', r.reason.message));
+
+    // Se todas as fontes falharem, avisa o erro em vez de fingir que não há notícias
+    if (resultados.every((r) => r.status === 'rejected')) {
+        return new Response(JSON.stringify({ erro: 'Fontes indisponíveis' }), {
+            status: 502,
+            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
         });
-        if (resECB.ok) {
-            const html = await resECB.text();
-            const regex = /<a[^>]+href="(https:\/\/www\.ecbahia\.com\/[^"]+)"[^>]*>([^<]{25,140})<\/a>/g;
-            let match;
-            while ((match = regex.exec(html)) !== null) {
-                const link = match[1];
-                const titulo = limparTexto(match[2]);
-                if (!link.includes('/category/') && !link.includes('/tag/') && !linksVistos.has(link)) {
-                    linksVistos.add(link);
-                    noticias.push({
-                        titulo,
-                        link,
-                        fonte: 'ECBahia.com',
-                        data: 'Mercado'
-                    });
-                }
-            }
-        }
-    } catch (e) {}
+    }
 
-    // Fonte 3: Futebol Baiano (Feed RSS da tag EC Bahia)
-    try {
-        const resFB = await fetch('https://futebolbahiano.org', {
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
-        if (resFB.ok) {
-            const xml = await resFB.text();
-            const items = xml.split('<item>').slice(1);
-            for (const item of items) {
-                const tituloMatch = item.match(/<title>([\s\S]*?)<\/title>/);
-                const linkMatch = item.match(/<link>([\s\S]*?)<\/link>/);
-                const dataMatch = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+    const vistos = new Set();
+    const noticias = resultados
+        .flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
+        .filter((n) => {
+            const t = semAcento(n.titulo);
+            if (!/^https?:\/\//.test(n.link) || !MENCIONA_BAHIA.test(t) || !MERCADO.test(t)) return false;
+            if (vistos.has(t)) return false;
+            vistos.add(t);
+            return true;
+        })
+        .sort((a, b) => b.timestamp - a.timestamp)
+        .slice(0, 24)
+        .map(({ timestamp, ...n }) => ({
+            ...n,
+            data: timestamp
+                ? new Date(timestamp).toLocaleDateString('pt-BR', { timeZone: 'America/Bahia' })
+                : 'Recente'
+        }));
 
-                if (tituloMatch && linkMatch) {
-                    const titulo = limparTexto(tituloMatch[1]);
-                    const link = limparTexto(linkMatch[1]);
-                    if (!linksVistos.has(link)) {
-                        linksVistos.add(link);
-                        noticias.push({
-                            titulo,
-                            link,
-                            fonte: 'Futebol Baiano',
-                            data: dataMatch ? new Date(limparTexto(dataMatch[1])).toLocaleDateString('pt-BR') : 'Recente'
-                        });
-                    }
-                }
-            }
-        }
-    } catch (e) {}
-
-    return new Response(JSON.stringify(noticias.slice(0, 24)), {
+    return new Response(JSON.stringify(noticias), {
         headers: {
             'Content-Type': 'application/json; charset=utf-8',
             'Cache-Control': 'public, max-age=300'
